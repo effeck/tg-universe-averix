@@ -9,9 +9,11 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           LabeledPrice, Message, PreCheckoutQuery)
+                           LabeledPrice, Message, PreCheckoutQuery, BufferedInputFile)
 from dotenv import load_dotenv
-from store import Store, GameError, CHOICES, STAR_PRICE
+from store import GameError, CHOICES, STAR_PRICE
+from evolution import EvolutionStore as Store, PLANETS, ITEMS, available
+from passport import passport
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -30,6 +32,7 @@ def menu():
     rows=[[('👤 Паспорт','profile'),('🎁 Награда дня','daily')],
           [('🌌 Экспедиция','explored'),('⚔️ Дуэль','duel')],
           [('🏆 Топ игроков','top'),('🛍 Магазин','shop')],
+          [('🎒 Инвентарь','inventory:0'),('🎯 Задания','quests')],
           [('👥 Пригласить','invite'),('⚙️ Приватность','privacy')]]
     return kb(rows)
 
@@ -45,6 +48,15 @@ def profile_text(p,supporter):
 
 def share_markup(link,text):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📤 Поделиться',url='https://t.me/share/url?url='+quote(link,safe='')+'&text='+quote(text,safe=''))], [InlineKeyboardButton(text='🏠 Меню',callback_data='home')]])
+
+async def show(m,text,reply_markup=None):
+    if m.text is not None:
+        try:
+            await m.edit_text(text,reply_markup=reply_markup)
+            return
+        except TelegramAPIError as e:
+            if 'message is not modified' in str(e).lower(): return
+    await m.answer(text,reply_markup=reply_markup)
 
 async def link(bot,payload):
     return f'https://t.me/{(await bot.me()).username}?start={payload}'
@@ -69,7 +81,7 @@ async def start(m:Message,store:Store):
             await open_duel(m,store,payload[2:],m.from_user.id)
             return
         except GameError as e: await m.answer(str(e))
-    await m.answer(f"🌌 Добро пожаловать в TG Universe!\nТвой паспорт #{p['id']:06d}.\nПо умолчанию ты скрыт из публичного рейтинга.\nВыполняй экспедиции, вызывай друзей и собирай достижения.",reply_markup=menu())
+    await m.answer(f"🌌 Добро пожаловать в TG Universe: Evolution!\nТвой паспорт #{p['id']:06d}.\nПо умолчанию ты скрыт из публичного рейтинга.\nВыполняй экспедиции, вызывай друзей и собирай достижения.",reply_markup=menu())
 
 @router.message(Command('menu','profile','help'))
 async def commands(m:Message,store:Store):
@@ -95,33 +107,34 @@ async def action(q:CallbackQuery,store:Store,bot:Bot):
     m=q.message
     try:
         k=q.data
-        if k=='home': await m.answer('🌌 Главное меню',reply_markup=menu())
+        if k=='home': await show(m,'🌌 Главное меню',reply_markup=menu())
         elif k=='profile':
             url=await link(bot,f'r_{p["id"]}')
-            await m.answer(profile_text(p,store.has_supporter(tg)),reply_markup=share_markup(url,f'Мой паспорт TG Universe #{p["id"]:06d} · уровень {1+p["xp"]//100}. Присоединяйся!'))
-        elif k in ('daily','explored'):
+            await show(m,profile_text(p,store.has_supporter(tg)),reply_markup=kb([[('🖼 Графический паспорт','passport')],[('👥 Поделиться ссылкой','invite')],[('🏠 Меню','home')]]))
+        elif k=='daily':
             xp,coins=store.claim(tg,k)
-            text='🎁 Награда получена!' if k=='daily' else '🌌 Экспедиция завершена! Ты обнаружил забытый маяк.'
-            await m.answer(f'{text}\n+{xp} XP · +{coins} U-Coins\nПри первой экспедиции по приглашению начисляется ещё 25 монет.',reply_markup=menu())
+            await show(m,f'🎁 Награда получена!\n+{xp} XP · +{coins} U-Coins',reply_markup=menu())
+        elif k=='explored':
+            await planets_screen(m,p)
         elif k=='duel':
-            await m.answer('Выбери тайный ход, затем отправь ссылку другу. Вызов действует 24 часа; без ставок.',reply_markup=kb([[(v,'create:'+k)] for k,v in CHOICES.items()]))
+            await show(m,'Выбери тайный ход, затем отправь ссылку другу. Вызов действует 24 часа; без ставок.',reply_markup=kb([[(v,'create:'+k)] for k,v in CHOICES.items()]))
         elif k=='top':
             lines=[f'{i}. {x["name"]} — {x["xp"]} XP' for i,x in enumerate(store.leaderboard(),1)]
-            await m.answer('🏆 ТОП 10\n\n'+('\n'.join(lines) or 'Пока нет игроков.'),reply_markup=menu())
+            await show(m,'🏆 ТОП 10\n\n'+('\n'.join(lines) or 'Пока нет игроков.'),reply_markup=menu())
         elif k=='shop':
             rows=[[('🔭 Значок — 250 U-Coins','buy_badge')]]
             if PAYMENTS: rows.append([(f'⭐ Покровитель — {STAR_PRICE} Stars','stars')])
             rows.append([('🏠 Меню','home')])
-            await m.answer('🛍 Только косметика. Покупки не дают боевого преимущества.',reply_markup=kb(rows))
+            await show(m,'🛍 Только косметика. Покупки не дают боевого преимущества.',reply_markup=kb(rows))
         elif k=='buy_badge':
             store.buy_badge(tg)
-            await m.answer('🔭 Значок исследователя получен!',reply_markup=menu())
+            await show(m,'🔭 Значок исследователя получен!',reply_markup=menu())
         elif k=='invite':
             url=await link(bot,f'r_{p["id"]}')
-            await m.answer(f'👥 Пригласи друга. После его первой экспедиции ты получишь 50 U-Coins, а друг — 25.\n{url}',reply_markup=share_markup(url,'Присоединяйся к TG Universe!'))
+            await show(m,f'👥 Пригласи друга. После его первой экспедиции ты получишь 50 U-Coins, а друг — 25.\n{url}',reply_markup=share_markup(url,'Присоединяйся к TG Universe!'))
         elif k=='privacy':
             hidden=store.toggle_privacy(tg)
-            await m.answer('Ты скрыт из рейтинга.' if hidden else 'Ты снова виден в рейтинге.',reply_markup=menu())
+            await show(m,'Ты скрыт из рейтинга.' if hidden else 'Ты снова виден в рейтинге.',reply_markup=menu())
         elif k=='stars':
             if not PAYMENTS: raise GameError('Платежи пока выключены.')
             if store.has_supporter(tg): raise GameError('Значок уже куплен.')
@@ -129,6 +142,70 @@ async def action(q:CallbackQuery,store:Store,bot:Bot):
             await bot.send_invoice(tg,title='Покровитель вселенной',description='Постоянный косметический значок профиля, без игровых преимуществ.',payload=f'{PRODUCT}:{tg}',currency='XTR',prices=[LabeledPrice(label='Значок',amount=STAR_PRICE)])
         await q.answer()
     except GameError as e: await q.answer(str(e),show_alert=True)
+
+async def planets_screen(m,p):
+    rows=[[(f'{"🌌" if available(p,i) else "🔒"} {planet} · ур. {1+2*i}',f'planet:{i}')] for i,(planet,_) in enumerate(PLANETS)]
+    rows.append([('🏠 Меню','home')])
+    await show(m,'🌌 Карта галактики\nОдна бесплатная экспедиция в сутки (UTC).\nШансы предметов: 50 / 25 / 15 / 8 / 2%.',reply_markup=kb(rows))
+
+async def inventory_screen(m,store,tg,page=0):
+    items=store.inventory(tg)
+    last=max(0,(len(items)-1)//8); page=max(0,min(page,last))
+    rows=[]; lines=[]
+    for r in items[page*8:page*8+8]:
+        item=ITEMS[r['item']]; mark='✅' if r['equipped'] else '▫️'
+        lines.append(f'{mark} {item["name"]} ×{r["qty"]} · {item["rarity"]}')
+        rows.append([(f'{mark} {item["name"]}',f'equip:{r["item"]}:{page}')])
+    nav=[]
+    if page: nav.append(('◀️',f'inventory:{page-1}'))
+    if page<last: nav.append(('▶️',f'inventory:{page+1}'))
+    if nav: rows.append(nav)
+    rows.append([('🏠 Меню','home')])
+    await show(m,f'🎒 Коллекция {len(items)}/50 · {page+1}/{last+1}\nНажми предмет, чтобы надеть или снять. Экипировка косметическая.\n\n'+('\n'.join(lines) or 'Пока пусто. Отправляйся на планету!'),reply_markup=kb(rows))
+
+@router.callback_query(F.data.in_({'passport','quests','quest_claim'}) | F.data.startswith('planet:') | F.data.startswith('inventory:') | F.data.startswith('equip:'))
+async def evolution_action(q:CallbackQuery,store:Store,bot:Bot):
+    tg=q.from_user.id; p=store.register(tg,name(q.from_user)); m=q.message; k=q.data
+    try:
+        if k=='passport':
+            picture=await asyncio.to_thread(passport,p,store.inventory(tg),store.has_supporter(tg))
+            url=await link(bot,f'r_{p["id"]}')
+            await m.answer_photo(BufferedInputFile(picture,filename='passport.png'),caption=f'✦ TG Universe · паспорт #{p["id"]:06d}\nПерешли карточку другу!\n{url}',reply_markup=share_markup(url,'Присоединяйся к TG Universe!'))
+        elif k.startswith('planet:'):
+            i=int(k.split(':')[1]); xp,coins,bonus,item=store.explore(tg,i)
+            info=ITEMS[item]
+            await show(m,f'🌌 {PLANETS[i][0]}: {PLANETS[i][1]}.\n+{xp} XP · +{coins} U-Coins'+(f'\n+{bonus} монет за приглашение' if bonus else '')+f'\n🎒 {info["name"]} · {info["rarity"]}',reply_markup=kb([[('🎒 Инвентарь','inventory:0'),('🎯 Задания','quests')],[('🏠 Меню','home')]]))
+        elif k.startswith('inventory:'):
+            await inventory_screen(m,store,tg,int(k.split(':')[1]))
+        elif k.startswith('equip:'):
+            _,item,page=k.split(':'); store.equip(tg,item); await inventory_screen(m,store,tg,int(page))
+        elif k in ('quests','quest_claim'):
+            if k=='quest_claim': store.claim_quest(tg)
+            a,b,c=store.quests(tg)
+            await show(m,f'🎯 Ежедневные задания (UTC)\n{"✅" if a else "▫️"} Получить награду дня\n{"✅" if b else "▫️"} Исследовать планету\n\nБонус: 25 XP + 30 U-Coins'+(' · получен' if c else '')+'\nПромокод: /promo КОД',reply_markup=kb(([ [('🎁 Забрать бонус','quest_claim')] ] if a and b and not c else [])+[[('🏠 Меню','home')]]))
+        await q.answer()
+    except GameError as e: await q.answer(str(e),show_alert=True)
+
+@router.message(Command('promo'))
+async def redeem_promo(m:Message,store:Store):
+    store.register(m.from_user.id,name(m.from_user)); args=(m.text or '').split(maxsplit=1)
+    if len(args)!=2: await m.answer('Используй /promo КОД'); return
+    try: await m.answer(f'🎁 Промокод активирован: +{store.redeem(m.from_user.id,args[1])} U-Coins',reply_markup=menu())
+    except GameError as e: await m.answer(str(e))
+
+@router.message(Command('admin','makepromo','myid'))
+async def admin_panel(m:Message,store:Store):
+    args=(m.text or '').split(); command=args[0].split('@')[0]
+    if command=='/myid': await m.answer(f'Твой Telegram ID: {m.from_user.id}'); return
+    if not ADMIN or m.from_user.id!=ADMIN: return
+    if command=='/admin':
+        x=store.stats()
+        await m.answer(f'⚙️ Evolution · админ-панель\nИгроков: {x["players"]}\nАктивных сегодня (награда/экспедиция): {x["active"]}\nМонет в обращении: {x["coins"]}\nЭкспедиций v0.2: {x["expeditions"]}\nПромоактиваций: {x["redemptions"]}\nStars без возвратов: {x["stars"]}\n\nСоздать код: /makepromo КОД МОНЕТЫ ЛИМИТ YYYY-MM-DD (UTC)')
+        return
+    if len(args)!=5: await m.answer('/makepromo КОД МОНЕТЫ ЛИМИТ YYYY-MM-DD'); return
+    try:
+        store.create_promo(args[1],int(args[2]),int(args[3]),args[4]); await m.answer('Промокод создан: '+args[1].upper())
+    except (GameError,ValueError) as e: await m.answer(str(e) if isinstance(e,GameError) else 'Монеты и лимит — целые числа.')
 
 @router.callback_query(F.data.startswith('create:'))
 async def create(q:CallbackQuery,store:Store,bot:Bot):
@@ -205,7 +282,7 @@ async def main():
     bot=Bot(token)
     dp=Dispatcher()
     dp.include_router(router)
-    await bot.set_my_commands([BotCommand(command=c,description=d) for c,d in [('start','Начать игру'),('menu','Меню'),('profile','Мой паспорт'),('privacy','Приватность'),('terms','Правила'),('paysupport','Поддержка платежей')]])
+    await bot.set_my_commands([BotCommand(command=c,description=d) for c,d in [('start','Начать игру'),('menu','Меню'),('profile','Мой паспорт'),('privacy','Приватность'),('terms','Правила'),('paysupport','Поддержка платежей'),('promo','Активировать промокод'),('myid','Мой Telegram ID')]])
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot,store=store,allowed_updates=dp.resolve_used_update_types())
 

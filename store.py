@@ -2,7 +2,7 @@
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from datetime import datetime, timezone
 
 CHOICES = {'rock': '🪨 Камень', 'paper': '📜 Бумага', 'scissors': '✂️ Ножницы'}
@@ -36,7 +36,7 @@ class Store:
               charge TEXT PRIMARY KEY, tg INTEGER NOT NULL REFERENCES players(tg),
               amount INTEGER NOT NULL, refunded INTEGER NOT NULL DEFAULT 0);
             ''')
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c:
             c.execute('PRAGMA journal_mode=WAL')
 
     @contextmanager
